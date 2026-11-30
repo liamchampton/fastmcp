@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import weakref
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from typing import TYPE_CHECKING
@@ -52,7 +52,7 @@ class LifespanMixin:
         return self._docket
 
     @asynccontextmanager
-    async def _shared_context_lifespan(self: FastMCP) -> AsyncIterator[None]:
+    async def _shared_context_lifespan(self: FastMCP) -> AsyncGenerator[None, None]:
         """Set up the process-level ``SharedContext`` and server ContextVar.
 
         ``SharedContext`` backs app-scoped ``Shared()`` dependencies and is
@@ -84,7 +84,7 @@ class LifespanMixin:
             _current_server.reset(server_token)
 
     @asynccontextmanager
-    async def _extensions_lifespan(self: FastMCP) -> AsyncIterator[None]:
+    async def _extensions_lifespan(self: FastMCP) -> AsyncGenerator[None, None]:
         """Enter each registered extension's lifespan, exit them on shutdown.
 
         Extension lifespans are entered once per runtime tree, at the root. A
@@ -177,7 +177,7 @@ class LifespanMixin:
             self._shared_context_snapshot = None
 
     @asynccontextmanager
-    async def _lifespan_manager(self: FastMCP) -> AsyncIterator[None]:
+    async def _lifespan_manager(self: FastMCP) -> AsyncGenerator[None, None]:
         async with self._lifespan_lock:
             if self._lifespan_result_set:
                 self._lifespan_ref_count += 1
@@ -206,40 +206,47 @@ class LifespanMixin:
                         self._lifespan_result = None
             return
 
-        # Use an explicit AsyncExitStack so we can shield teardown from
-        # cancellation. Without this, Ctrl-C causes CancelledError to
-        # propagate into lifespan finally blocks, preventing any async
-        # cleanup (e.g. closing DB connections, flushing buffers).
-        stack = AsyncExitStack()
-        try:
-            user_lifespan_result = await stack.enter_async_context(self._lifespan(self))
-            await stack.enter_async_context(self._shared_context_lifespan())
-            await stack.enter_async_context(self._extensions_lifespan())
-
-            self._lifespan_result = user_lifespan_result
-            self._lifespan_result_set = True
-
-            # Start lifespans for all providers. An earlier provider's lifespan
-            # can add bundled providers to a later one, so reconcile against
-            # each provider immediately before it starts.
-            for provider in self.providers:
-                self._register_provider_extensions(provider)
-                await stack.enter_async_context(provider.lifespan())
-
-            await self._validate_task_extension_registered()
-
-            self._started.set()
+        # Shield teardown from cancellation so Ctrl-C doesn't abort async
+        # cleanup in lifespan finally blocks (closing DB connections,
+        # flushing buffers). The scope is opened before anything is entered
+        # and only flipped to shielded at teardown: a fresh shielded scope
+        # around `stack.aclose()` would sit on top of any cancel scope a
+        # lifespan holds across its yield (e.g. an anyio task group), and
+        # exiting that inner scope would then fail with "Attempted to exit a
+        # cancel scope that isn't the current task's current cancel scope".
+        with anyio.CancelScope() as teardown_scope:
+            stack = AsyncExitStack()
             try:
-                yield
+                user_lifespan_result = await stack.enter_async_context(
+                    self._lifespan(self)
+                )
+                await stack.enter_async_context(self._shared_context_lifespan())
+                await stack.enter_async_context(self._extensions_lifespan())
+
+                self._lifespan_result = user_lifespan_result
+                self._lifespan_result_set = True
+
+                # Start lifespans for all providers. An earlier provider's lifespan
+                # can add bundled providers to a later one, so reconcile against
+                # each provider immediately before it starts.
+                for provider in self.providers:
+                    self._register_provider_extensions(provider)
+                    await stack.enter_async_context(provider.lifespan())
+
+                await self._validate_task_extension_registered()
+
+                self._started.set()
+                try:
+                    yield
+                finally:
+                    self._started.clear()
             finally:
-                self._started.clear()
-        finally:
-            try:
-                with anyio.CancelScope(shield=True):
+                teardown_scope.shield = True
+                try:
                     await stack.aclose()
-            finally:
-                async with self._lifespan_lock:
-                    self._lifespan_ref_count -= 1
-                    if self._lifespan_ref_count == 0:
-                        self._lifespan_result_set = False
-                        self._lifespan_result = None
+                finally:
+                    async with self._lifespan_lock:
+                        self._lifespan_ref_count -= 1
+                        if self._lifespan_ref_count == 0:
+                            self._lifespan_result_set = False
+                            self._lifespan_result = None

@@ -21,11 +21,12 @@ Example:
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator, Iterator, Sequence
+from collections.abc import AsyncGenerator, Generator, Sequence
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, TypeVar
 
+import fastmcp
 from fastmcp.exceptions import NotFoundError, ToolError
 from fastmcp.server.providers.base import Provider
 from fastmcp.server.transforms import Namespace
@@ -66,7 +67,8 @@ class AggregateProvider(Provider):
 
     Errors from individual providers are logged and skipped by default. Set
     ``provider_error_strategy="raise"`` to fail the aggregate operation when
-    any provider fails.
+    any provider fails. The ``mounted_components_raise_on_load_error`` setting
+    does the same for every aggregate.
 
     Example:
         ```python
@@ -97,6 +99,9 @@ class AggregateProvider(Provider):
         self.provider_error_strategy = provider_error_strategy
         self.providers: list[Provider] = list(providers or [])
         self._extension_scopes: list[_ExtensionScope] = []
+        # Identities already warned about for mixing versioned and
+        # unversioned components across providers; warned once each.
+        self._warned_version_mix: set[str] = set()
 
     def required_extensions(self) -> Sequence[ServerExtension]:
         """Collect bundled extensions from children in provider order."""
@@ -106,10 +111,17 @@ class AggregateProvider(Provider):
             for extension in provider.required_extensions()
         ]
 
+    def _served_servers(self) -> Sequence[FastMCP]:
+        return [
+            server
+            for provider in self.providers
+            for server in provider._served_servers()
+        ]
+
     @contextmanager
     def _extension_runtime(
         self, available: frozenset[str], *, root: FastMCP | None
-    ) -> Iterator[None]:
+    ) -> Generator[None, None, None]:
         """Carry each root's restrictions through the live provider tree."""
         with ExitStack() as stack:
             scope = _ExtensionScope(available, root, stack)
@@ -136,10 +148,14 @@ class AggregateProvider(Provider):
                 - Tools become "namespace_toolname"
                 - Resources become "protocol://namespace/path"
                 - Prompts become "namespace_promptname"
+
+        Raises:
+            ValueError: If adding the provider would create a composition cycle.
         """
         # Import here to avoid circular imports
         from fastmcp.server.server import FastMCP
 
+        self._check_provider_cycle(provider)
         self._validate_provider_extensions(provider)
 
         # Auto-wrap FastMCP servers to ensure middleware is invoked
@@ -166,6 +182,29 @@ class AggregateProvider(Provider):
                 scope.stack.enter_context(stack.pop_all())
             self.providers.append(provider)
 
+    def _check_provider_cycle(self, provider: Provider) -> None:
+        """Reject a new edge back to this aggregate before changing any state."""
+        from fastmcp.server.providers.fastmcp_provider import FastMCPProvider
+        from fastmcp.server.providers.wrapped_provider import _WrappedProvider
+
+        pending = [provider]
+        visited: set[int] = set()
+        while pending:
+            current = pending.pop()
+            if current is self:
+                raise ValueError(
+                    "Cannot add provider: cycle detected in the provider graph"
+                )
+            if id(current) in visited:
+                continue
+            visited.add(id(current))
+            if isinstance(current, AggregateProvider):
+                pending.extend(current.providers)
+            elif isinstance(current, FastMCPProvider):
+                pending.append(current.server)
+            elif isinstance(current, _WrappedProvider):
+                pending.append(current._inner)
+
     def _validate_provider_extensions(self, provider: Provider) -> None:
         """Require a provider's bundles in every active runtime using this aggregate."""
         if not self._extension_scopes:
@@ -180,6 +219,16 @@ class AggregateProvider(Provider):
                     "Its lifespan has already started. "
                     "Finish composing providers before serving."
                 )
+
+    def _raises_on_provider_error(self) -> bool:
+        """Whether a failing provider fails the aggregate operation.
+
+        The global setting is read on every call so it can be toggled at runtime.
+        """
+        return (
+            self.provider_error_strategy == "raise"
+            or fastmcp.settings.mounted_components_raise_on_load_error
+        )
 
     def _collect_list_results(
         self, results: list[Sequence[T] | BaseException], operation: str
@@ -197,9 +246,13 @@ class AggregateProvider(Provider):
         # so version variants of the same component are NOT reported as
         # collisions (matching _get_highest_version_result behavior).
         seen_keys: dict[str, int] = {}
+        # Identity without the version -> {versioned?: first provider index}.
+        # One server refuses to mix the two under one identity; across
+        # providers nothing does, so it is warned about once per identity.
+        seen_versioning: dict[str, dict[bool, int]] = {}
         for i, result in enumerate(results):
             if isinstance(result, BaseException):
-                if self.provider_error_strategy == "raise":
+                if self._raises_on_provider_error():
                     raise result
                 logger.warning(
                     f"Error during {operation} from provider "
@@ -216,8 +269,38 @@ class AggregateProvider(Provider):
                             f"from provider {self.providers[i]} "
                             f"(first seen from provider {self.providers[first]})"
                         )
+                    if operation != "get_tasks":
+                        self._warn_version_mix(key, item, i, seen_versioning)
                 collected.append(item)
         return collected
+
+    def _warn_version_mix(
+        self,
+        key: str,
+        item: object,
+        index: int,
+        seen: dict[str, dict[bool, int]],
+    ) -> None:
+        """Warn once when one identity is versioned in one provider only."""
+        version = getattr(item, "version", None)
+        # The key always ends "@{version}" (an empty version keys like none),
+        # so this leaves the identity, e.g. "tool:calc".
+        identity = key.removesuffix(version or "").removesuffix("@")
+        by_kind = seen.setdefault(identity, {})
+        versioned = bool(version)
+        by_kind.setdefault(versioned, index)
+        other = by_kind.get(not versioned)
+        if other is None or other == index or identity in self._warned_version_mix:
+            return
+        self._warned_version_mix.add(identity)
+        versioned_in, unversioned_in = (index, other) if versioned else (other, index)
+        logger.warning(
+            f"Component {identity!r} is versioned in provider "
+            f"{self.providers[versioned_in]} and unversioned in provider "
+            f"{self.providers[unversioned_in]}. A request for a version the "
+            "versioned one lacks can run the unversioned one, which is not "
+            "listed. Give the mounted server a namespace, or version both."
+        )
 
     def _get_highest_version_result(
         self,
@@ -233,7 +316,7 @@ class AggregateProvider(Provider):
         for i, result in enumerate(results):
             if isinstance(result, BaseException):
                 if not isinstance(result, NotFoundError):
-                    if self.provider_error_strategy == "raise":
+                    if self._raises_on_provider_error():
                         raise result
                     logger.warning(
                         f"Error during {operation} from provider "
@@ -269,7 +352,7 @@ class AggregateProvider(Provider):
             (p.get_tool(name, version) for p in self.providers),
             return_exceptions=True,
         )
-        return self._get_highest_version_result(results, f"get_tool({name!r})")  # type: ignore[return-value]  # ty:ignore[invalid-argument-type, invalid-return-type]
+        return self._get_highest_version_result(results, f"get_tool({name!r})")  # type: ignore[return-value]  # ty:ignore[invalid-argument-type, invalid-explicit-return]
 
     async def get_app_tool(self, app_name: str, tool_name: str) -> Tool | None:
         """Query all child providers for an app tool."""
@@ -279,7 +362,7 @@ class AggregateProvider(Provider):
         )
         for r in results:
             if isinstance(r, BaseException):
-                if self.provider_error_strategy == "raise":
+                if self._raises_on_provider_error():
                     raise r
                 continue
             if r is not None:
@@ -310,7 +393,7 @@ class AggregateProvider(Provider):
         matches: list[Tool] = []
         for r in results:
             if isinstance(r, BaseException):
-                if isinstance(r, ToolError) or self.provider_error_strategy == "raise":
+                if isinstance(r, ToolError) or self._raises_on_provider_error():
                     raise r
                 continue
             if r is not None:
@@ -346,7 +429,7 @@ class AggregateProvider(Provider):
             (p.get_resource(uri, version) for p in self.providers),
             return_exceptions=True,
         )
-        return self._get_highest_version_result(results, f"get_resource({uri!r})")  # type: ignore[return-value]  # ty:ignore[invalid-argument-type, invalid-return-type]
+        return self._get_highest_version_result(results, f"get_resource({uri!r})")  # type: ignore[return-value]  # ty:ignore[invalid-argument-type, invalid-explicit-return]
 
     # -------------------------------------------------------------------------
     # Resource Templates
@@ -370,7 +453,7 @@ class AggregateProvider(Provider):
         )
         return self._get_highest_version_result(
             list(results), f"get_resource_template({uri!r})"
-        )  # type: ignore[return-value]  # ty:ignore[invalid-return-type]
+        )  # type: ignore[return-value]  # ty:ignore[invalid-explicit-return]
 
     # -------------------------------------------------------------------------
     # Prompts
@@ -392,7 +475,7 @@ class AggregateProvider(Provider):
             (p.get_prompt(name, version) for p in self.providers),
             return_exceptions=True,
         )
-        return self._get_highest_version_result(results, f"get_prompt({name!r})")  # type: ignore[return-value]  # ty:ignore[invalid-argument-type, invalid-return-type]
+        return self._get_highest_version_result(results, f"get_prompt({name!r})")  # type: ignore[return-value]  # ty:ignore[invalid-argument-type, invalid-explicit-return]
 
     # -------------------------------------------------------------------------
     # Tasks
@@ -404,14 +487,15 @@ class AggregateProvider(Provider):
             (p.get_tasks() for p in self.providers),
             return_exceptions=True,
         )
-        return self._collect_list_results(results, "get_tasks")
+        components = self._collect_list_results(results, "get_tasks")
+        return await self._apply_task_transforms(components)
 
     # -------------------------------------------------------------------------
     # Lifecycle
     # -------------------------------------------------------------------------
 
     @asynccontextmanager
-    async def lifespan(self) -> AsyncIterator[None]:
+    async def lifespan(self) -> AsyncGenerator[None, None]:
         """Combine lifespans of all providers."""
         from fastmcp.server.dependencies import get_server
 

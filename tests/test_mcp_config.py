@@ -7,12 +7,13 @@ import os
 import sys
 import tempfile
 import time
-from collections.abc import AsyncGenerator, AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
+import anyio
 import psutil
 import pytest
 from mcp_types import TextContent
@@ -41,8 +42,10 @@ from fastmcp.mcp_config import (
     TransformingStdioMCPServer,
 )
 from fastmcp.server.elicitation import AcceptedElicitation
+from fastmcp.server.middleware import Middleware
 from fastmcp.server.providers.proxy import ProxyClient
 from fastmcp.tools.base import Tool as FastMCPTool
+from fastmcp.utilities.tests import temporary_settings
 
 # Some tests in this module spawn subprocess servers via stdio, each paying a
 # full interpreter startup plus `import fastmcp` (~0.7s). They take 3-6s idle,
@@ -179,7 +182,7 @@ def _make_protocol_era_server(name: str, starts: list[str] | None = None) -> Fas
     else:
 
         @asynccontextmanager
-        async def lifespan(_server: FastMCP) -> AsyncIterator[dict[str, Any]]:
+        async def lifespan(_server: FastMCP) -> AsyncGenerator[dict[str, Any], None]:
             starts.append(name)
             yield {}
 
@@ -288,7 +291,7 @@ async def test_failed_known_legacy_backend_does_not_downgrade_healthy_backends()
     @asynccontextmanager
     async def unavailable_lifespan(
         server: FastMCP,
-    ) -> AsyncIterator[dict[str, Any]]:
+    ) -> AsyncGenerator[dict[str, Any], None]:
         if server.name == "unavailable":
             raise RuntimeError("backend unavailable")
         yield {}
@@ -578,6 +581,39 @@ def test_parse_single_remote_config():
     transport = mcp_config.mcpServers["test_server"].to_transport()
     assert isinstance(transport, StreamableHttpTransport)
     assert transport.url == "http://localhost:8000"
+
+
+def test_parse_single_remote_config_default_sse_event_size():
+    config = {
+        "mcpServers": {
+            "test_server": {
+                "url": "http://localhost:8000",
+            }
+        }
+    }
+    mcp_config = MCPConfig.from_dict(config)
+    server = mcp_config.mcpServers["test_server"]
+    assert isinstance(server, RemoteMCPServer)
+    assert server.max_sse_event_size == 1024 * 1024
+    transport = server.to_transport()
+    assert isinstance(transport, StreamableHttpTransport)
+    assert transport.max_sse_event_size == 1024 * 1024
+
+
+def test_remote_config_max_sse_event_size_passthrough():
+    """max_sse_event_size is forwarded from RemoteMCPServer to StreamableHttpTransport."""
+    server = RemoteMCPServer(url="http://localhost:8000", max_sse_event_size=None)
+    assert server.max_sse_event_size is None
+    transport = server.to_transport()
+    assert isinstance(transport, StreamableHttpTransport)
+    assert transport.max_sse_event_size is None
+
+    server = RemoteMCPServer(
+        url="http://localhost:8000", max_sse_event_size=4 * 1024 * 1024
+    )
+    transport = server.to_transport()
+    assert isinstance(transport, StreamableHttpTransport)
+    assert transport.max_sse_event_size == 4 * 1024 * 1024
 
 
 def test_parse_remote_config_with_transport():
@@ -1259,6 +1295,65 @@ async def test_multi_server_timeout_propagation():
         )
 
 
+class HangingHandshakeMiddleware(Middleware):
+    """Never answers, so a client connecting to this server never finishes negotiating."""
+
+    async def on_message(self, context, call_next):
+        await anyio.sleep_forever()
+
+
+async def test_multi_server_init_timeout_bounds_backend_connect():
+    """`init_timeout` also bounds each backend's connect in a multi-server config.
+
+    Backends connect before the outer client's own init timeout starts, so a
+    backend that never completes the handshake would otherwise block the whole
+    connect instead of being skipped.
+    """
+    stuck_server = FastMCP()
+    stuck_server.add_middleware(HangingHandshakeMiddleware())
+    config = MCPConfig(
+        mcpServers={
+            "stuck": InMemoryStdioMCPServer(mcp=stuck_server),
+            "good": InMemoryStdioMCPServer(mcp=_make_greet_server()),
+        }
+    )
+
+    # The outer deadline only turns an unbounded wait into a fast failure.
+    with anyio.fail_after(10):
+        async with Client(config, init_timeout=0.5) as client:
+            tools = await client.list_tools()
+
+    assert [tool.name for tool in tools] == ["good_greet"]
+
+
+async def test_multi_server_disabled_init_timeout_overrides_global_setting():
+    """An explicit `init_timeout=0` reaches the backends as disabled, not as None.
+
+    A `None` would make each backend client reload the global setting.
+    """
+    config = MCPConfig(
+        mcpServers={
+            "a": InMemoryStdioMCPServer(mcp=_make_greet_server()),
+            "b": InMemoryStdioMCPServer(mcp=_make_greet_server()),
+        }
+    )
+    seen: list[Any] = []
+    from fastmcp.server.providers.proxy import StatefulProxyClient as real
+
+    def capture(*args: Any, **kwargs: Any):
+        seen.append(kwargs.get("init_timeout", "missing"))
+        return real(*args, **kwargs)
+
+    with (
+        temporary_settings(client_init_timeout=5),
+        patch("fastmcp.server.providers.proxy.StatefulProxyClient", capture),
+    ):
+        async with Client(config, init_timeout=0):
+            pass
+
+    assert seen == [0, 0]
+
+
 def _make_session_server() -> FastMCP:
     app = FastMCP()
 
@@ -1347,6 +1442,38 @@ async def test_multi_server_clone_does_not_close_original_backends():
         assert result.data == 3
 
     assert len(closed) == 4
+
+
+@pytest.mark.parametrize("closer_connected", [False, True])
+async def test_multi_server_close_leaves_live_clone_backends(closer_connected: bool):
+    """Closing one client of a config leaves a live `new()` clone's backends alone."""
+    closed: list[FastMCPTransport] = []
+    config = MCPConfig(
+        mcpServers={
+            "server1": ClosingInMemoryStdioMCPServer(
+                mcp=_make_add_server(), closed=closed
+            ),
+            "server2": ClosingInMemoryStdioMCPServer(
+                mcp=_make_add_server(), closed=closed
+            ),
+        }
+    )
+
+    original = Client(config)
+    clone = original.new()
+
+    async with AsyncExitStack() as stack:
+        if closer_connected:
+            await stack.enter_async_context(original)
+        async with clone:
+            await original.close()
+
+            # Only the closed client's own backends go, if it had any.
+            assert len(closed) == (2 if closer_connected else 0)
+            result = await clone.call_tool("server1_add", {"a": 1, "b": 2})
+            assert result.data == 3
+
+    assert len(closed) == (4 if closer_connected else 2)
 
 
 async def test_single_server_config_transport():
@@ -1500,3 +1627,90 @@ async def test_script(tmp_path: Path) -> AsyncGenerator[Path, Any]:
         yield Path(f.name)
 
     pass
+
+
+@requires_subprocess
+@pytest.mark.flaky(retries=3)
+async def test_single_server_config_transform_added_tags_filtering(tmp_path: Path):
+    """Tags added by a `tools` transform are visible to include_tags/exclude_tags
+    on a single-server config, matching the multi-server behavior (#6196)."""
+    server_script = inspect.cleandoc("""
+        from fastmcp import FastMCP
+
+        mcp = FastMCP()
+
+        @mcp.tool
+        def add(a: int, b: int) -> int:
+            return a + b
+
+        @mcp.tool
+        def subtract(a: int, b: int) -> int:
+            return a - b
+
+        if __name__ == '__main__':
+            mcp.run()
+        """)
+
+    script_path = tmp_path / "test.py"
+    script_path.write_text(server_script)
+
+    async def list_tool_names(server_options: dict) -> set[str]:
+        config = {
+            "mcpServers": {
+                "test": {"command": "python", "args": [str(script_path)]}
+                | server_options
+            }
+        }
+        client = Client(config)
+        async with client:
+            return {tool.name for tool in await client.list_tools()}
+
+    included = await list_tool_names(
+        {"tools": {"add": {"tags": ["keep"]}}, "include_tags": ["keep"]}
+    )
+    assert included == {"add"}
+
+    excluded = await list_tool_names(
+        {"tools": {"add": {"tags": ["drop"]}}, "exclude_tags": ["drop"]}
+    )
+    assert excluded == {"subtract"}
+
+
+async def test_single_server_transform_added_tags_filtering_in_memory():
+    """Same as the subprocess test above, but in-memory so it runs everywhere.
+
+    The transforming single-server path must apply the `tools` transform
+    before the include_tags/exclude_tags filters — tags the transform adds
+    are invisible to filters registered first.
+    """
+    from fastmcp.client.transports import FastMCPTransport
+
+    backend = FastMCP()
+
+    @backend.tool
+    def add(a: int, b: int) -> int:
+        return a + b
+
+    @backend.tool
+    def subtract(a: int, b: int) -> int:
+        return a - b
+
+    config = TransformingStdioMCPServer(
+        command="unused",
+        args=[],
+        tools={"add": {"tags": ["keep"]}},
+        include_tags=["keep"],
+    )
+
+    with patch.object(
+        StdioMCPServer,
+        "to_transport",
+        lambda self: FastMCPTransport(mcp=backend),
+    ):
+        wrapped, _ = config._to_server_and_underlying_transport()
+
+    client = Client(FastMCPTransport(mcp=wrapped))
+    async with client:
+        tool_names = {tool.name for tool in await client.list_tools()}
+
+    assert tool_names == {"add"}

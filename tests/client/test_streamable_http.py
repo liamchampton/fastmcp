@@ -2,10 +2,14 @@ import asyncio
 import json
 import sys
 from contextlib import suppress
+from typing import Any, cast
 from unittest.mock import AsyncMock, call
 
+import httpx2
 import pytest
 from mcp import MCPError
+from mcp.server.transport_security import DEFAULT_MAX_REQUEST_BODY_SIZE
+from mcp.shared._httpx_utils import McpHttpClientFactory
 from mcp_types import TextResourceContents
 
 from fastmcp import Context
@@ -244,6 +248,33 @@ async def test_stateless_http_still_accepts_post(
         assert result.data == "Hello, World!"
 
 
+async def test_max_request_body_size():
+    """A body over the default limit is only accepted once the limit is raised."""
+    request = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "greet", "arguments": {"name": "World"}},
+    }
+    # Pad with whitespace: debug logging a 4 MiB argument takes seconds.
+    body = json.dumps(request).ljust(DEFAULT_MAX_REQUEST_BODY_SIZE + 1)
+    headers = {"accept": "application/json", "content-type": "application/json"}
+
+    async def post(**kwargs: Any) -> httpx2.Response:
+        async with asgi_server(
+            create_test_server(), stateless_http=True, json_response=True, **kwargs
+        ) as running_server:
+            async with running_server.http_client(headers=headers) as http_client:
+                return await http_client.post(running_server.url, content=body)
+
+    response = await post()
+    assert response.status_code == 413
+
+    response = await post(max_request_body_size=2 * DEFAULT_MAX_REQUEST_BODY_SIZE)
+    assert response.status_code == 200
+    assert response.json()["result"]["content"][0]["text"] == "Hello, World!"
+
+
 async def test_nested_streamable_http_server_resolves_correctly(nested_server: str):
     """Test patch for https://github.com/modelcontextprotocol/python-sdk/pull/659"""
     async with Client(
@@ -276,3 +307,35 @@ class TestTimeout:
         async with streamable_http_server.client(timeout=2) as client:
             with pytest.raises(MCPError):
                 await client.call_tool("sleep", {"seconds": 0.2}, timeout=0.1)
+
+
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+@pytest.mark.parametrize("client_timeout", [None, 0.25])
+async def test_factory_owned_timeout_is_preserved(
+    streamable_http_server: ASGIServer, mode: str, client_timeout: float | None
+):
+    """A factory's own timeout stands when the client sets none, and an
+    explicit client timeout is still forwarded to the factory, extending
+    but never shortening MCP's 300s read default."""
+    created: list[httpx2.AsyncClient] = []
+
+    def factory(**kwargs: Any) -> httpx2.AsyncClient:
+        kwargs.setdefault("timeout", httpx2.Timeout(0.15))
+        http_client = streamable_http_server.http_client(**kwargs)
+        created.append(http_client)
+        return http_client
+
+    transport = StreamableHttpTransport(
+        streamable_http_server.url,
+        httpx_client_factory=cast(McpHttpClientFactory, factory),
+    )
+    async with Client(transport, timeout=client_timeout, mode=mode):
+        pass
+
+    expected = (
+        httpx2.Timeout(0.15)
+        if client_timeout is None
+        else httpx2.Timeout(30.0, read=max(300.0, client_timeout))
+    )
+    assert created
+    assert all(client.timeout == expected for client in created)

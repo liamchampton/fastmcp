@@ -4,8 +4,9 @@ from pathlib import Path
 import pytest
 
 from fastmcp.cli.install import install_app
+from fastmcp.cli.install.claude_desktop import install_claude_desktop
 from fastmcp.cli.install.mcp_json import install_mcp_json
-from fastmcp.cli.install.shared import validate_server_name
+from fastmcp.cli.install.shared import process_common_args, validate_server_name
 from fastmcp.cli.install.stdio import install_stdio
 
 
@@ -162,6 +163,63 @@ class TestClaudeDesktopInstall:
         assert bound.arguments.get("config_path") is None
 
 
+class TestClaudeDesktopConfigFile:
+    """Claude Desktop only creates its config file once the user opens Edit Config."""
+
+    @pytest.fixture
+    def server_file(self, tmp_path: Path) -> Path:
+        server_file = tmp_path / "server.py"
+        server_file.write_text(
+            "from fastmcp import FastMCP\n\nmcp = FastMCP('demo')\n", encoding="utf-8"
+        )
+        return server_file
+
+    @pytest.fixture
+    def config_dir(self, tmp_path: Path) -> Path:
+        config_dir = tmp_path / "claude"
+        config_dir.mkdir()
+        return config_dir
+
+    @pytest.mark.parametrize("existing", [None, "", "  \n\t\n"])
+    def test_install_creates_missing_or_blank_config_file(
+        self, server_file: Path, config_dir: Path, existing: str | None
+    ):
+        config_file = config_dir / "claude_desktop_config.json"
+        if existing is not None:
+            config_file.write_text(existing, encoding="utf-8")
+
+        assert install_claude_desktop(
+            server_file, "mcp", "demo", config_path=config_dir
+        )
+
+        saved = json.loads(config_file.read_text(encoding="utf-8"))
+        assert list(saved["mcpServers"]) == ["demo"]
+        assert saved["mcpServers"]["demo"]["args"][-1] == f"{server_file.resolve()}:mcp"
+
+    def test_install_keeps_other_settings_in_existing_config_file(
+        self, server_file: Path, config_dir: Path
+    ):
+        config_file = config_dir / "claude_desktop_config.json"
+        config_file.write_text(
+            json.dumps(
+                {
+                    "preferences": {"theme": "dark"},
+                    "mcpServers": {"other": {"command": "npx", "args": ["other"]}},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        assert install_claude_desktop(
+            server_file, "mcp", "demo", config_path=config_dir
+        )
+
+        saved = json.loads(config_file.read_text(encoding="utf-8"))
+        assert saved["preferences"] == {"theme": "dark"}
+        assert saved["mcpServers"]["other"]["command"] == "npx"
+        assert saved["mcpServers"]["demo"]["args"][-1] == f"{server_file.resolve()}:mcp"
+
+
 class TestInstallConfigEncoding:
     """MCP config files are UTF-8 (RFC 8259), so installers must not decode them via the locale."""
 
@@ -223,6 +281,56 @@ class TestInstallConfigEncoding:
 
         file, _, _, _, _ = await process_common_args(str(spec), None, [], [], None)
         assert file.name == "服务器.py"
+
+
+class TestProcessCommonArgsNameDetection:
+    """The server name is only a default: failing to import the server must not abort an install."""
+
+    async def test_uses_server_name_when_import_succeeds(self, tmp_path: Path):
+        server_file = tmp_path / "weather.py"
+        server_file.write_text(
+            "from fastmcp import FastMCP\n\nmcp = FastMCP('demo')\n", encoding="utf-8"
+        )
+
+        _, _, name, _, _ = await process_common_args(
+            str(server_file), None, [], [], None
+        )
+
+        assert name == "demo"
+
+    @pytest.mark.parametrize(
+        "failing_import",
+        [
+            'import os\n\nAPI_KEY = os.environ["FASTMCP_TEST_MISSING_KEY"]\n',
+            'raise RuntimeError("could not connect")\n',
+            "raise SystemExit(1)\n",
+        ],
+        ids=["missing-env-var", "runtime-error", "system-exit"],
+    )
+    async def test_falls_back_to_file_stem_when_import_raises(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing_import: str
+    ):
+        """Servers that read config at import time still install without `--name`."""
+        monkeypatch.delenv("FASTMCP_TEST_MISSING_KEY", raising=False)
+        server_file = tmp_path / "weather.py"
+        server_file.write_text(
+            failing_import + "from fastmcp import FastMCP\n\nmcp = FastMCP('demo')\n",
+            encoding="utf-8",
+        )
+
+        file, _, name, _, _ = await process_common_args(
+            str(server_file), None, [], ["API_KEY=secret"], None
+        )
+
+        assert file == server_file
+        assert name == "weather"
+
+    async def test_keyboard_interrupt_during_import_propagates(self, tmp_path: Path):
+        server_file = tmp_path / "weather.py"
+        server_file.write_text("raise KeyboardInterrupt\n", encoding="utf-8")
+
+        with pytest.raises(KeyboardInterrupt):
+            await process_common_args(str(server_file), None, [], [], None)
 
 
 class TestCursorInstall:

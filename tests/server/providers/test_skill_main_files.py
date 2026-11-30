@@ -1,5 +1,6 @@
 """Main files and directory entries in skill providers."""
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -8,6 +9,13 @@ from mcp_types import TextResourceContents
 
 from fastmcp import Client, FastMCP
 from fastmcp.server.providers.skills import SkillProvider, SkillsDirectoryProvider
+
+# These providers are deprecated; tests/skills/test_deprecated_paths.py checks
+# the warnings.
+pytestmark = [
+    pytest.mark.filterwarnings("ignore::fastmcp._warnings.FastMCPDeprecationWarning"),
+    pytest.mark.skipif(sys.platform == "win32", reason="Symlinks need privileges"),
+]
 
 
 def make_skill(path: Path, content: str = "# Instructions") -> Path:
@@ -69,7 +77,7 @@ async def test_main_file_links_within_skill_directory_remain_readable(
     skill.mkdir()
     content = "# Instructions\n\nRésumé"
     target = skill / "instructions.md"
-    target.write_text(content, encoding="utf-8")
+    target.write_bytes(content.encode("utf-8"))
     main_file = skill / main_file_name
     main_file.parent.mkdir(exist_ok=True)
     main_file.symlink_to(target)
